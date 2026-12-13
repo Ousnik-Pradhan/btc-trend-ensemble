@@ -165,7 +165,7 @@ Stops cut some drawdowns but roughly halved long-only profit. Confidence votes l
 
 ![Stop and confidence variants](images/strategy_variants.png)
 
-### 4. Gold (XAUUSD)
+### 4. Future aspect of strategy execution on Gold (XAUUSD)
 The unchanged long-only rules, June 2004 to January 2026: **+442%** ($54,218) against +1,173% for buy and hold; drawdown -31% against -45%. From 2023: +138% against +168%. Gold had fewer deep crashes to sidestep.
 
 ## Project files
@@ -178,4 +178,5 @@ The unchanged long-only rules, June 2004 to January 2026: **+442%** ($54,218) ag
 | `data/data.csv` | BTC candles used for the results |
 | `images/` | Charts and result graphics |
 
-No licence file is included. Add one, and check you have the right to share `data.csv`, before publishing.
+## License
+MIT
