@@ -1,22 +1,3 @@
-#!/usr/bin/env python3
-"""
-BTC/USD confluence strategy (trend + price action + SMC/ICT) with backtester.
-
-Requirements:  pip install pandas numpy matplotlib
-Usage:
-    python btc_smc_backtest.py yourdata.csv                     # trades 4h candles by default
-    python btc_smc_backtest.py yourdata.csv --timeframe 1h
-    python btc_smc_backtest.py yourdata.csv --long-only --fee 0.001
-    python btc_smc_backtest.py yourdata.csv --ablation          # which modules help or hurt
-    python btc_smc_backtest.py yourdata.csv --check-lookahead   # prove no future data is used
-
-CSV columns (Binance kline format):
-    Open time, Open, High, Low, Close, Volume, Close time, Quote asset volume,
-    Number of trades, Taker buy base asset volume, Taker buy quote asset volume, Ignore
-
-Timing: a signal is evaluated when a candle CLOSES and filled at the NEXT candle's open.
-Swing points are only used after the candles that confirm them have closed.
-"""
 import argparse
 from dataclasses import dataclass, field, replace
 
@@ -30,30 +11,26 @@ COLUMNS = ["Open time", "Open", "High", "Low", "Close", "Volume", "Close time",
 
 @dataclass
 class Config:
-    # account / execution
     initial_capital: float = 10_000.0
-    slippage: float = 0.001          # 0.1% against you on every fill
-    fee: float = 0.0                 # per side; 0.001 = 0.1%
-    risk_per_trade: float = 0.01     # fraction of equity lost if the stop is hit
-    max_leverage: float = 1.0        # 1.0 = never borrow
+    slippage: float = 0.001
+    fee: float = 0.0
+    risk_per_trade: float = 0.01
+    max_leverage: float = 1.0
     allow_short: bool = True
-    # indicators
     ema_fast: int = 20
     ema_mid: int = 50
     ema_slow: int = 200
     st_period: int = 10
     st_mult: float = 3.0
     atr_period: int = 14
-    swing: int = 5                   # candles each side that define a swing point
+    swing: int = 5
     breakout_len: int = 20
-    zone_life: int = 200             # candles an OB / FVG / supply-demand zone stays valid
-    # trade management
+    zone_life: int = 200
     min_score: float = 7.0
     min_adx_breakout: float = 20.0
-    reward_risk: float = 3.0         # take-profit in multiples of risk (R)
-    breakeven_at: float = 1.5        # move stop to breakeven after this many R
-    cooldown: int = 6                # candles to wait after an exit
-    # modules switched off (used by --ablation)
+    reward_risk: float = 3.0
+    breakeven_at: float = 1.5
+    cooldown: int = 6
     disabled: frozenset = field(default_factory=frozenset)
 
 
@@ -63,7 +40,6 @@ MODULES = ["ema", "supertrend", "htf", "order_block", "supply_demand", "fvg",
            "momentum", "vwap", "killzone"]
 
 
-# ---------------------------------------------------------------- data
 def _to_datetime(s: pd.Series) -> pd.Series:
     if pd.api.types.is_numeric_dtype(s):
         v = s.iloc[0]
@@ -79,7 +55,6 @@ def load_csv(path: str, timeframe: str | None = None) -> pd.DataFrame:
                       names=None if has_header else COLUMNS)
     raw.columns = [c.strip().lower() for c in raw.columns]
 
-    # Binance files can switch from milliseconds to microseconds part-way through
     t = raw["open time"]
     if pd.api.types.is_numeric_dtype(t):
         t = t.where(t < 1e14, t // 1000).where(t > 1e11, t * 1000)
@@ -91,7 +66,6 @@ def load_csv(path: str, timeframe: str | None = None) -> pd.DataFrame:
         print(f"Data warning: dropped {blank} row(s) with no Open time")
     df = df[df.index.notna()].dropna().sort_index(kind="stable")
     if df.index.has_duplicates:
-        # keep the copy whose price is closest to the last candle that had a unique time
         unique = ~df.index.duplicated(keep=False)
         ref = df.close.where(unique).ffill().bfill()
         order = np.lexsort(((df.close - ref).abs().to_numpy(), df.index.asi8))
@@ -105,7 +79,6 @@ def load_csv(path: str, timeframe: str | None = None) -> pd.DataFrame:
         data_end = df.index[-1] + src_bar
         df = df.resample(timeframe).agg({"open": "first", "high": "max", "low": "min",
                                          "close": "last", "volume": "sum"}).dropna()
-        # drop a final candle that has not finished forming
         if len(df) and data_end < df.index[-1] + pd.Timedelta(timeframe):
             df = df.iloc[:-1]
     if len(df) < 500:
@@ -113,12 +86,11 @@ def load_csv(path: str, timeframe: str | None = None) -> pd.DataFrame:
     return df
 
 
-# ---------------------------------------------------------------- indicators
 def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
 
 
-def rma(s, n):  # Wilder smoothing
+def rma(s, n):
     return s.ewm(alpha=1 / n, adjust=False).mean()
 
 
@@ -131,7 +103,6 @@ def add_indicators(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     d["atr"] = rma(tr, cfg.atr_period)
     d["ema_f"], d["ema_m"], d["ema_s"] = ema(c, cfg.ema_fast), ema(c, cfg.ema_mid), ema(c, cfg.ema_slow)
 
-    # RSI, MACD, ADX
     delta = c.diff()
     d["rsi"] = 100 - 100 / (1 + rma(delta.clip(lower=0), 14) / rma(-delta.clip(upper=0), 14))
     macd = ema(c, 12) - ema(c, 26)
@@ -142,7 +113,6 @@ def add_indicators(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     pdi, mdi = 100 * rma(pdm, 14) / d.atr, 100 * rma(mdm, 14) / d.atr
     d["adx"] = rma(100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan), 14)
 
-    # Supertrend
     st_atr = rma(tr, cfg.st_period)
     mid = (h + l) / 2
     ub = (mid + cfg.st_mult * st_atr).to_numpy(copy=True)
@@ -162,16 +132,13 @@ def add_indicators(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
             direction[i] = direction[i - 1]
     d["st_dir"] = direction
 
-    # Rolling VWAP and volume average
     tp = (h + l + c) / 3
     d["vwap"] = (tp * d.volume).rolling(96, min_periods=20).sum() / d.volume.rolling(96, min_periods=20).sum()
     d["vol_avg"] = d.volume.rolling(20).mean()
 
-    # Donchian channel of PREVIOUS candles
     d["don_hi"] = h.rolling(cfg.breakout_len).max().shift()
     d["don_lo"] = l.rolling(cfg.breakout_len).min().shift()
 
-    # Higher-timeframe bias, using only higher-timeframe candles that have closed
     htf = pd.Timedelta("1D") if bar < pd.Timedelta("1D") else pd.Timedelta("7D")
     hc = c.resample(htf, label="left", closed="left").last().dropna()
     he = ema(hc, 50)
@@ -179,21 +146,17 @@ def add_indicators(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
                               np.where((hc < he) & (he.diff() < 0), -1, 0)), index=hc.index + htf)
     d["htf"] = bias.reindex(d.index + bar, method="ffill").fillna(0).to_numpy()
 
-    # Previous day's high / low (liquidity pools)
     day = d.index.floor("D")
     daily = d.groupby(day)[["high", "low"]].agg({"high": "max", "low": "min"}).shift()
     d["pdh"] = daily.high.reindex(day).to_numpy()
     d["pdl"] = daily.low.reindex(day).to_numpy()
 
-    # ICT kill zones (UTC): London 07-10, New York 12-15. Only meaningful intraday.
     hour = d.index.hour
     d["killzone"] = (bar <= pd.Timedelta("1h")) & (((hour >= 7) & (hour < 10)) | ((hour >= 12) & (hour < 15)))
     return d
 
 
-# ---------------------------------------------------------------- price structure + scoring
 def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
-    """One causal pass over the candles. Row i only uses candles 0..i."""
     d = add_indicators(df, cfg)
     n, k = len(d), cfg.swing
     o, h, l, c, v = (d[x].to_numpy() for x in ["open", "high", "low", "close", "volume"])
@@ -205,9 +168,9 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     stop_l, stop_s = np.full(n, np.nan), np.full(n, np.nan)
     reason = np.full(n, "", dtype=object)
 
-    highs, lows = [], []                       # confirmed swings as (index, price)
-    zones = []                                 # dicts: kind, side (+1 demand / -1 supply), top, bot, born
-    structure = 0                              # +1 bullish, -1 bearish (BOS / CHoCH)
+    highs, lows = [], []
+    zones = []
+    structure = 0
     broken_hi = broken_lo = -1
     last_sweep = {1: -999, -1: -999}
     used = cfg.disabled
@@ -215,7 +178,6 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     for i in range(max(k * 2, 2), n):
         atr = A["atr"][i]
 
-        # 1) confirm swing points that happened k candles ago
         p = i - k
         if h[p] == h[p - k:i + 1].max():
             highs.append((p, h[p]))
@@ -226,7 +188,6 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         if i < cfg.ema_slow or len(highs) < 3 or len(lows) < 3:
             continue
 
-        # 2) market structure: break of structure / change of character
         hi_idx, hi_px = highs[-1]
         lo_idx, lo_px = lows[-1]
         bull_break = c[i] > hi_px and hi_idx != broken_hi
@@ -236,7 +197,6 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         if bear_break:
             structure, broken_lo = -1, lo_idx
 
-        # 3) which existing zones is this candle reacting from?
         zones = [z for z in zones
                  if i - z["born"] <= cfg.zone_life
                  and not (z["side"] == 1 and c[i] < z["bot"])
@@ -244,7 +204,6 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         hit = {(z["kind"], z["side"]) for z in zones
                if (z["side"] == 1 and l[i] <= z["top"]) or (z["side"] == -1 and h[i] >= z["bot"])}
 
-        # 4) liquidity sweeps: wick takes a level, candle closes back inside
         low_pools = [px for _, px in lows[-3:]] + [A["pdl"][i]]
         high_pools = [px for _, px in highs[-3:]] + [A["pdh"][i]]
         if any(l[i] < px < c[i] and l[i - 1] >= px for px in low_pools):
@@ -265,23 +224,19 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
                     return True
                 return False
 
-            # --- trend
             add("ema", "trend", 1.0, side * (c[i] - A["ema_s"][i]) > 0 and side * (A["ema_m"][i] - A["ema_s"][i]) > 0)
             add("supertrend", "trend", 1.0, A["st_dir"][i] == side)
             add("htf", "trend", 1.0, A["htf"][i] == side)
 
-            # --- location (where are we?)
             add("order_block", "location", 1.0, ("ob", side) in hit)
             add("supply_demand", "location", 1.0, ("sd", side) in hit)
             add("fvg", "location", 1.0, ("fvg", side) in hit)
 
-            # support / resistance: a level tested by 2+ swings
             pivots = [px for _, px in highs[-15:]] + [px for _, px in lows[-15:]]
             wick = l[i] if side == 1 else h[i]
             near = [px for px in pivots if abs(wick - px) <= 0.35 * atr]
             add("support_resistance", "location", 1.0, len(near) >= 2 and side * (c[i] - np.mean(near or [0])) > 0)
 
-            # Fibonacci retracement 50%-78.6% (ICT optimal trade entry) of the latest swing leg
             leg_lo, leg_hi = lows[-1][1], highs[-1][1]
             size = leg_hi - leg_lo
             right_order = (highs[-1][0] > lows[-1][0]) if side == 1 else (lows[-1][0] > highs[-1][0])
@@ -291,9 +246,8 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
             eq = (leg_hi + leg_lo) / 2
             add("premium_discount", "location", 0.5, side * (eq - c[i]) > 0)
 
-            # trendlines through the last two swings
-            own = lows if side == 1 else highs          # line we bounce from
-            opp = highs if side == 1 else lows          # line we break through
+            own = lows if side == 1 else highs
+            opp = highs if side == 1 else lows
             (x1, y1), (x2, y2) = own[-2], own[-1]
             if side * (y2 - y1) > 0:
                 line = y2 + (y2 - y1) / (x2 - x1) * (i - x2)
@@ -305,7 +259,6 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
                 now, prev = y2 + slope * (i - x2), y2 + slope * (i - 1 - x2)
                 tl_break = add("trendline", "trigger", 1.0, side * (c[i] - now) > 0 and side * (c[i - 1] - prev) <= 0)
 
-            # --- triggers (why now?)
             add("market_structure", "trigger", 1.0, structure == side)
             swept = add("liquidity_sweep", "trigger", 1.5, i - last_sweep[side] <= 3)
             level = A["don_hi"][i] if side == 1 else A["don_lo"][i]
@@ -315,13 +268,11 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
             tail = (min(o[i], c[i]) - l[i]) if side == 1 else (h[i] - max(o[i], c[i]))
             candle = add("candle", "trigger", 1.0, engulf or (tail > 0.6 * rng and rng > 0.8 * atr))
 
-            # --- momentum / timing
             add("momentum", "momentum", 0.5, side * (A["macd_hist"][i] - A["macd_hist"][i - 1]) > 0)
             add("momentum", "momentum", 0.5, 40 < A["rsi"][i] < 70 if side == 1 else 30 < A["rsi"][i] < 60)
             add("vwap", "momentum", 0.5, side * (c[i] - A["vwap"][i]) > 0)
             add("killzone", "momentum", 0.5, bool(A["killzone"][i]))
 
-            # caps stop many overlapping indicators from counting the same thing repeatedly
             total = (pts.get("trend", 0) + min(pts.get("location", 0), 3.0)
                      + min(pts.get("trigger", 0), 3.5) + pts.get("momentum", 0))
             (score_l if side == 1 else score_s)[i] = total
@@ -338,17 +289,16 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
                 signal[i] = side
                 reason[i] = ("pullback: " if pullback else "breakout: ") + "+".join(dict.fromkeys(tags))
 
-        # 5) register new zones (they can only be used from the next candle on)
         for side, broke, since in ((1, bull_break, hi_idx), (-1, bear_break, lo_idx)):
-            if broke:  # order block = last opposite candle before the break of structure
+            if broke:
                 for j in range(i - 1, max(since - k, i - 30, 0), -1):
                     if side * (c[j] - o[j]) < 0:
                         zones.append(dict(kind="ob", side=side, top=h[j], bot=l[j], born=i))
                         break
-        if abs(c[i] - o[i]) > 1.5 * atr and abs(c[i - 1] - o[i - 1]) < 0.6 * atr:   # base then impulse
+        if abs(c[i] - o[i]) > 1.5 * atr and abs(c[i - 1] - o[i - 1]) < 0.6 * atr:
             zones.append(dict(kind="sd", side=1 if c[i] > o[i] else -1,
                               top=h[i - 1], bot=l[i - 1], born=i))
-        if l[i] - h[i - 2] > 0.25 * atr:                                            # fair value gaps
+        if l[i] - h[i - 2] > 0.25 * atr:
             zones.append(dict(kind="fvg", side=1, top=l[i], bot=h[i - 2], born=i))
         if l[i - 2] - h[i] > 0.25 * atr:
             zones.append(dict(kind="fvg", side=-1, top=l[i - 2], bot=h[i], born=i))
@@ -360,7 +310,6 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     return d
 
 
-# ---------------------------------------------------------------- backtest
 def backtest(d: pd.DataFrame, cfg: Config):
     o, h, l, c = (d[x].to_numpy() for x in ["open", "high", "low", "close"])
     sig, sl_l, sl_s, why = (d[x].to_numpy() for x in ["signal", "stop_long", "stop_short", "reason"])
@@ -385,11 +334,9 @@ def backtest(d: pd.DataFrame, cfg: Config):
 
     for i in range(len(d)):
         prev = i - 1
-        # exit at this open if the previous close gave a reversal
         if pos and prev >= 0 and sig[prev] == -pos["side"] and st[prev] == -pos["side"]:
             close_position(i, o[i], "reversal")
 
-        # entry at this open from the previous candle's signal
         if pos is None and prev >= 0 and sig[prev] != 0 and i >= next_entry and cash > 0:
             side = int(sig[prev])
             entry = o[i] * (1 + side * cfg.slippage)
@@ -403,19 +350,18 @@ def backtest(d: pd.DataFrame, cfg: Config):
                            target=entry + side * cfg.reward_risk * risk, risk=risk,
                            risk_cash=risk * qty, time=idx[i], setup=why[prev])
 
-        # intrabar exits; if stop and target are both inside one candle, assume the stop came first
         if pos:
             side = pos["side"]
             worst, best = (l[i], h[i]) if side == 1 else (h[i], l[i])
             if side * (worst - pos["stop"]) <= 0:
-                price = o[i] if side * (o[i] - pos["stop"]) < 0 else pos["stop"]   # gaps fill at open
+                price = o[i] if side * (o[i] - pos["stop"]) < 0 else pos["stop"]
                 tag = "breakeven" if pos["stop"] != pos["initial_stop"] else "stop"
                 close_position(i, price, tag)
             elif side * (best - pos["target"]) >= 0:
                 price = o[i] if side * (o[i] - pos["target"]) > 0 else pos["target"]
                 close_position(i, price, "target")
             elif side * (best - pos["entry"]) >= cfg.breakeven_at * pos["risk"]:
-                be = pos["entry"] * (1 + side * (cfg.slippage + 2 * cfg.fee))     # takes effect next candle
+                be = pos["entry"] * (1 + side * (cfg.slippage + 2 * cfg.fee))
                 if side * (c[i] - be) > 0:
                     pos["stop"] = max(pos["stop"], be) if side == 1 else min(pos["stop"], be)
 
@@ -426,7 +372,6 @@ def backtest(d: pd.DataFrame, cfg: Config):
     return pd.DataFrame(trades), pd.Series(equity, index=idx, name="equity")
 
 
-# ---------------------------------------------------------------- reporting
 def metrics(trades: pd.DataFrame, equity: pd.Series, price: pd.Series, cfg: Config) -> dict:
     final = equity.iloc[-1]
     years = max((equity.index[-1] - equity.index[0]).days / 365.25, 1e-9)
