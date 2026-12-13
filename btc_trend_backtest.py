@@ -1,8 +1,3 @@
-#!/usr/bin/env python3
-"""BTC trend ensemble (long / cash, no leverage). Keep next to btc_smc_backtest.py.
-Usage: python btc_trend_backtest.py data.csv [--fee 0.001]
-Ten daily trend rules each vote; the share voting "up" is the share of the account held in BTC.
-Decided on the daily close, traded at the next day's open."""
 import argparse
 import numpy as np, pandas as pd
 import btc_smc_backtest as b
@@ -26,7 +21,6 @@ for e,x in ((20,10),(55,20),(100,50)):
     rules[f'don{e}_{x}']=pd.Series(out,index=day.index,dtype=float)
 R=pd.DataFrame(rules)
 def sim(target,start,end,cost=a.slippage + a.fee):
-    # target known at day close, traded at next day's open
     o=d.open.resample('1D').first().dropna(); c=day
     t=target.shift().fillna(0)
     o,c,t=o[start:end],c[start:end],t[start:end]
